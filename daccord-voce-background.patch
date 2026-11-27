@@ -25,9 +25,13 @@ diff -ru a/android/app/src/github/AndroidManifest.xml daccord-master/android/app
  </manifest>
 diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundConnectionService.kt daccord-master/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundConnectionService.kt
 --- a/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundConnectionService.kt	2026-11-20 21:28:38.000000000 +0000
-+++ b/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundConnectionService.kt	2026-11-26 07:26:10.242117972 +0000
-@@ -8,7 +8,9 @@
++++ b/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundConnectionService.kt	2026-11-27 20:27:39.570547949 +0000
+@@ -6,9 +6,13 @@
+ import android.app.Service
+ import android.content.Context
  import android.content.Intent
++import android.Manifest
++import android.content.pm.PackageManager
  import android.content.pm.ServiceInfo
  import android.os.Build
 +import android.net.wifi.WifiManager
@@ -36,7 +40,7 @@ diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundCo
  import androidx.core.app.NotificationCompat
  import androidx.core.app.ServiceCompat
  
-@@ -19,10 +21,15 @@
+@@ -19,10 +23,15 @@
  /// notifications while the app is backgrounded. Started/stopped over the
  /// `com.daccord.app/background_connection` channel (see MainActivity).
  class BackgroundConnectionService : Service() {
@@ -53,7 +57,7 @@ diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundCo
          // START_NOT_STICKY: the service exists only to keep the Dart isolate's
          // process unfrozen while the app is backgrounded. If the OS kills the
          // process there is no Flutter engine left to reconnect, so auto-restart
-@@ -31,7 +38,40 @@
+@@ -31,7 +40,40 @@
          return START_NOT_STICKY
      }
  
@@ -95,7 +99,7 @@ diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundCo
          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
              val channel = NotificationChannel(
                  CHANNEL_ID,
-@@ -55,8 +95,11 @@
+@@ -55,8 +97,11 @@
              PendingIntent.FLAG_IMMUTABLE,
          )
          val notification = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -109,21 +113,58 @@ diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/BackgroundCo
              .setSmallIcon(R.drawable.app_icon)
              .setOngoing(true)
              .setPriority(NotificationCompat.PRIORITY_MIN)
-@@ -69,7 +112,12 @@
-             NOTIFICATION_ID,
-             notification,
-             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+@@ -64,12 +109,44 @@
+             .setContentIntent(openApp)
+             .build()
+ 
+-        ServiceCompat.startForeground(
+-            this,
+-            NOTIFICATION_ID,
+-            notification,
+-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
 -                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-+                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-+                // FOREGROUND_SERVICE_TYPE_MICROPHONE exists since API 30.
-+                if (voice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-+                }
++        val baseType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
++        } else {
++            0
++        }
++        // Android 14+ throws SecurityException (app crash) if the microphone
++        // type is requested before RECORD_AUDIO has been granted, so only add
++        // it once the permission is really there.
++        val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
++            PackageManager.PERMISSION_GRANTED
++        val withMic = voice && micGranted &&
++            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
++        try {
++            ServiceCompat.startForeground(
++                this,
++                NOTIFICATION_ID,
++                notification,
++                if (withMic) {
++                    baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
++                } else {
++                    baseType
++                },
++            )
++        } catch (e: SecurityException) {
++            // Never crash the app: fall back to the plain data-sync service.
++            try {
++                ServiceCompat.startForeground(
++                    this,
++                    NOTIFICATION_ID,
++                    notification,
++                    baseType,
++                )
++            } catch (e2: Exception) {
++                stopSelf()
++            }
++        }
++    }
 +                type
              } else {
                  0
              },
-@@ -79,9 +127,11 @@
+@@ -79,9 +156,11 @@
      companion object {
          private const val CHANNEL_ID = "background-connection"
          private const val NOTIFICATION_ID = 41672
@@ -183,8 +224,10 @@ diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/MainActivity
                  }
              }
 --- a/lib/features/notifications/controllers/background_connection.dart	2026-11-20 21:28:38.000000000 +0000
-+++ b/lib/features/notifications/controllers/background_connection.dart	2026-11-26 07:26:10.242341104 +0000
-@@ -1,6 +1,7 @@
++++ b/lib/features/notifications/controllers/background_connection.dart	2026-11-27 20:27:39.570732786 +0000
+@@ -1,6 +1,9 @@
++import 'dart:async';
++
  import 'package:bonfire/features/authentication/models/accord_auth_state.dart';
  import 'package:bonfire/features/authentication/repositories/accord_auth.dart';
  import 'package:bonfire/features/settings/controllers/settings.dart';
@@ -192,7 +235,7 @@ diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/MainActivity
  import 'package:bonfire/shared/app_info.dart';
  import 'package:flutter/foundation.dart';
  import 'package:flutter/services.dart';
-@@ -25,6 +26,7 @@
+@@ -25,6 +28,7 @@
    );
  
    bool _running = false;
@@ -200,7 +243,7 @@ diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/MainActivity
  
    @override
    void build() {
-@@ -38,17 +40,29 @@
+@@ -38,17 +42,46 @@
      final loggedIn = ref.watch(
        accordAuthProvider.select((s) => s is AccordAuthLoggedIn),
      );
@@ -211,6 +254,23 @@ diff -ru a/android/app/src/main/kotlin/com/daccord_projects/daccord/MainActivity
 +      voiceControllerProvider.select((v) => v.isConnected),
 +    );
 +    _apply((enabled && loggedIn) || (inCall && loggedIn), voice: inCall);
++
++    // The microphone permission is only granted after the call connects, and
++    // the service only gets the microphone type once it is. Re-send `start`
++    // for a short while so it upgrades as soon as the permission is there.
++    if (inCall && loggedIn) {
++      var ticks = 0;
++      final timer = Timer.periodic(const Duration(seconds: 3), (t) {
++        if (++ticks > 20) {
++          t.cancel();
++          return;
++        }
++        _channel
++            .invokeMethod<void>('start', {'voice': true})
++            .catchError((Object _) {});
++      });
++      ref.onDispose(timer.cancel);
++    }
    }
  
 -  Future<void> _apply(bool shouldRun) async {
